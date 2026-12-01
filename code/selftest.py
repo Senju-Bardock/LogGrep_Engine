@@ -103,7 +103,8 @@ def check_chunk_boundaries(tmp, log):
         print("skip  chunk-boundary check (needs gcc and log_searcher.c next to this script)")
         return 0, 0
     tiny = tmp / ("tiny.exe" if os.name == "nt" else "tiny")
-    build = subprocess.run([compiler, "-O2", "-DMAP_CHUNK=64", "-o", str(tiny), str(source)], capture_output=True)
+    flags = ["-O2", "-DMAP_CHUNK=64", "-DPAR_MIN_BYTES=0"] + ([] if os.name == "nt" else ["-pthread"])
+    build = subprocess.run([compiler] + flags + ["-o", str(tiny), str(source)], capture_output=True)
     if build.returncode != 0:
         print("skip  chunk-boundary check (could not compile the test build)")
         return 0, 0
@@ -116,12 +117,18 @@ def check_chunk_boundaries(tmp, log):
     for extra in searches:
         for flags in ([], ["-c"]):
             cmd = extra + levels + flags + [str(log)]
-            a = subprocess.run([str(tiny)] + cmd, capture_output=True)
+            a = subprocess.run([str(tiny), "-j", "1"] + cmd, capture_output=True)
             b = subprocess.run([str(tiny), "-B"] + cmd, capture_output=True)
             checks += 1
             if (a.stdout, a.stderr, a.returncode) != (b.stdout, b.stderr, b.returncode):
                 failures += 1
                 print(f"FAIL  chunk boundaries: {' '.join(extra + flags)}")
+            for threads in ("2", "5"):  # the same search split between several threads
+                t = subprocess.run([str(tiny), "-j", threads] + cmd, capture_output=True)
+                checks += 1
+                if (t.stdout, t.stderr, t.returncode) != (b.stdout, b.stderr, b.returncode):
+                    failures += 1
+                    print(f"FAIL  {threads} threads give a different result: {' '.join(extra + flags)}")
     return checks, failures
 
 
@@ -260,6 +267,138 @@ def check_prefilter_cases(tmp):
     return checks, failures
 
 
+def native_binary():
+    """The native command-line program (loggrep.c), if it has been built next to this script."""
+    path = HERE / ("loggrep.exe" if os.name == "nt" else "loggrep")
+    return path if path.exists() else None
+
+
+def run_native(binary, log, queries, extra, export=None, py_engine=False):
+    """Runs the native loggrep (or loggrep.py with --engine python) and returns
+    (stdout, summary lines, return code), in the same shape as run()."""
+    if py_engine:
+        cmd = [sys.executable, str(LOGGREP)]
+    else:
+        cmd = [str(binary)]
+    cmd += [str(log), "-q", str(queries), "--no-color"] + extra
+    if py_engine:
+        cmd += ["--engine", "python"]
+    if export:
+        cmd += ["--export", str(export)]
+    proc = subprocess.run(cmd, capture_output=True)
+    wanted = ("Lines scanned", "Matches", "By level")
+    summary = [l for l in proc.stderr.decode("utf-8", "replace").splitlines() if l.startswith(wanted)]
+    summary = [" ".join(sorted(l.replace(",", " ").split())) for l in summary]
+    return proc.stdout, summary, proc.returncode
+
+
+def check_native_cli(tmp, log, queries, cases):
+    """Compares the native loggrep program with loggrep.py: same console output, same
+    summary, same exit code and byte-identical exports, including the cases it hands over to
+    Python. Returns (checks, failures)."""
+    binary = native_binary()
+    if not binary:
+        print("skip  native loggrep checks (build it first: gcc -O2 -Wall -Wextra -o loggrep loggrep.c)")
+        return 0, 0
+    checks = failures = 0
+    for name, extra in cases.items():
+        for mode, flags in (("lines", []), ("count", ["--count"])):
+            want = run_native(binary, log, queries, extra + flags, py_engine=True)
+            got = run_native(binary, log, queries, extra + flags)
+            got_threads = run_native(binary, log, queries, extra + flags + ["--threads", "3"])
+            checks += 1
+            if want != got or want != got_threads:
+                failures += 1
+                print(f"FAIL  native loggrep, {name} [{mode}]: differs from loggrep.py")
+        for kind in ("txt", "csv", "json"):
+            out_py, out_native = tmp / f"n_py.{kind}", tmp / f"n_c.{kind}"
+            run_native(binary, log, queries, extra + ["--count"], out_py, py_engine=True)
+            run_native(binary, log, queries, extra + ["--count"], out_native)
+            checks += 1
+            if out_py.read_bytes() != out_native.read_bytes():
+                failures += 1
+                print(f"FAIL  native loggrep, {name} [export .{kind}]: files differ")
+    # requests the native program must pass on to Python (it cannot do them itself)
+    handed_over = {
+        "backreference": ["-r", r"(\\w)\\1"],
+        "lookbehind": ["-r", r"(?<=TESTLINE )plain"],
+    }
+    for name, extra in handed_over.items():
+        for flags in ([], ["--count"]):
+            checks += 1
+            want = run_native(binary, log, queries, extra + flags, py_engine=True)
+            got = run_native(binary, log, queries, extra + flags)
+            if want != got:
+                failures += 1
+                print(f"FAIL  native loggrep hands over a {name} differently from loggrep.py")
+    # mistakes in the command line: same exit code and nothing on stdout
+    mistakes = {
+        "missing file": [str(tmp / "nothing.log"), "-e", "x"],
+        "unknown profile": [str(log), "-q", str(queries), "-p", "no_such_profile"],
+        "no pattern": [str(log), "-q", str(queries)],
+    }
+    for name, args in mistakes.items():
+        checks += 1
+        a = subprocess.run([sys.executable, str(LOGGREP)] + args, capture_output=True)
+        b = subprocess.run([str(binary)] + args, capture_output=True)
+        if (a.returncode, a.stdout) != (b.returncode, b.stdout):
+            failures += 1
+            print(f"FAIL  native loggrep, {name}: exit code or output differs from loggrep.py")
+    return checks, failures
+
+
+def check_colour_output(tmp, log, queries):
+    """Runs loggrep.py and the native loggrep inside a pseudo-terminal and compares the coloured
+    output byte by byte (POSIX only: Windows has no pty). Returns (checks, failures)."""
+    binary = native_binary()
+    if not binary or os.name == "nt":
+        print("skip  coloured output checks (needs the native loggrep and a POSIX system)")
+        return 0, 0
+    import pty
+    import select
+
+    def in_terminal(cmd):
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(cmd, stdout=slave, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        os.close(slave)
+        out = b""
+        while True:
+            ready, _, _ = select.select([master], [], [], 10)
+            if not ready:
+                break
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+        proc.wait()
+        os.close(master)
+        return out, proc.returncode
+
+    coloured = {
+        "profile with levels": ["-p", "t"],
+        "two overlapping literals": ["-e", "TEST", "-e", "TESTLINE"],
+        "the shorter literal first": ["-e", "TESTLINE", "-e", "TEST"],
+        "ignore case": ["-e", "testline", "-e", "error", "-i", "-m", "200"],
+        "levels in the text": ["-e", "ERROR", "-e", "FATAL", "-e", "WARN"],
+        "exclude": ["-e", "TESTLINE", "-x", "EXCLUDEME", "-m", "100"],
+        "regex (handed over to Python)": ["-r", "ERROR|WARN"],
+        "no matches": ["-e", "THIS_NEVER_APPEARS"],
+    }
+    checks = failures = 0
+    for name, extra in coloured.items():
+        base = [str(log), "-q", str(queries)] + extra
+        want = in_terminal([sys.executable, str(LOGGREP)] + base + ["--engine", "python"])
+        got = in_terminal([str(binary)] + base)
+        checks += 1
+        if want != got:
+            failures += 1
+            print(f"FAIL  coloured output, {name}: differs from loggrep.py")
+    return checks, failures
+
+
 def main():
     if not loggrep.find_c_binary():
         sys.exit("log_searcher not found. Build it first: "
@@ -293,8 +432,9 @@ def main():
                 py = run("python", log, queries, extra + flags)
                 c = run("c", log, queries, extra + flags)
                 c_blocks = run("c", log, queries, extra + flags + ["--no-mmap"])
+                c_threads = run("c", log, queries, extra + flags + ["--threads", "3"])
                 checks += 1
-                if py != c or py != c_blocks:
+                if py != c or py != c_blocks or py != c_threads:
                     failures += 1
                     print(f"FAIL  {name} [{mode}]: console output or summary differ")
             # exported files, byte by byte
@@ -316,6 +456,18 @@ def main():
             if run("auto", log, queries, fallback + flags) != run("python", log, queries, fallback + flags):
                 failures += 1
                 print("FAIL  unsupported regex: automatic fallback to Python gives different results")
+        # --engine c must refuse (not silently use Python) a regex the C engine cannot handle
+        refused = run("c", log, queries, ["-r", r"(\w)\1", "--count"])
+        checks += 1
+        if refused[2] == 0:
+            failures += 1
+            print("FAIL  --engine c accepted a regular expression with a backreference")
+        extra_checks, extra_failures = check_native_cli(tmp, log, queries, cases)
+        checks += extra_checks
+        failures += extra_failures
+        extra_checks, extra_failures = check_colour_output(tmp, log, queries)
+        checks += extra_checks
+        failures += extra_failures
         extra_checks, extra_failures = check_chunk_boundaries(tmp, log)
         checks += extra_checks
         failures += extra_failures
